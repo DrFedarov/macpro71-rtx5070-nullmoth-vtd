@@ -52,8 +52,9 @@ The T2 (bridgeOS) depends on VT-d, so the driver has to work with VT-d on. That 
 - `nv_requires_dma_remap` returns true when the GPU has an IOMMU mapper: the device's own mapper
   (`IOMapper::copyMapperForDevice`) or else the system mapper (`IOMapper::gSystem`). On a Mac Pro 7,1 the 5070 uses
   the system mapper.
-- `nv_dma_map_alloc` / `nv_dma_unmap_alloc` map the memory through `IODMACommand` with that mapper and rewrite RM's
-  page array from physical to device addresses, as `dma_map_*` does on Linux. They accept only memory the driver
+- `nv_dma_map_alloc` / `nv_dma_unmap_alloc` map the memory through `IODMACommand` with that mapper, using a private
+  physical-range `IOMemoryDescriptor` over the same pages, and rewrite RM's page array from physical to device
+  addresses, as `dma_map_*` does on Linux. They accept only memory the driver
   allocated itself (`nv_alloc_pages`) or registered user pages (`nv_register_user_pages`); anything else is refused
   and logged rather than guessed at.
 - Without a mapper (VT-d off, as on most PCs), nothing changes.
@@ -73,9 +74,11 @@ without it. With this patch, an unpatched build matches the shipped 3.1 `NVRM` b
 | Driver | NullMoth 3.1 (`install.sh`) + this patch |
 | Result | GSP boots, Metal and Vulkan devices present, card fans idle, no panics |
 
-**Not yet booted:** the user-pages part of the patch (mapping pages that GPU clients pin) is built but has not been
-booted yet. The allocation path that gets GSP running was tested first. Without the user-pages part, each GPU client's
-pinned page is refused and logged. This README will be updated after that test.
+**User pages, not yet booted:** the first version of the user-pages part (mapping pages that GPU clients pin) **panicked
+at boot** (`complete() while dma active`): it prepared the pin's own memory descriptor, and RM unpins before it unmaps.
+The current patch maps through a private physical descriptor built from the page list instead, for both kinds of
+memory. It has been built and installed but not booted yet. If you tried the earlier commit, update. The allocation-only
+version, which gets GSP running, was booted and tested first. This README will be updated after the next boot test.
 
 Display paths in NullMoth that still use physical addresses (surface paging, hybrid laptops, framebuffer setup) are
 untouched. They are not used with a headless card, and may need the same treatment for a 5070 that drives a monitor.
