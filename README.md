@@ -52,11 +52,13 @@ The T2 (bridgeOS) depends on VT-d, so the driver has to work with VT-d on. That 
 - `nv_requires_dma_remap` returns true when the GPU has an IOMMU mapper: the device's own mapper
   (`IOMapper::copyMapperForDevice`) or else the system mapper (`IOMapper::gSystem`). On a Mac Pro 7,1 the 5070 uses
   the system mapper.
-- `nv_dma_map_alloc` / `nv_dma_unmap_alloc` map the memory through `IODMACommand` with that mapper, using a private
-  physical-range `IOMemoryDescriptor` over the same pages, and rewrite RM's page array from physical to device
-  addresses, as `dma_map_*` does on Linux. They accept only memory the driver
+- `nv_dma_map_alloc` / `nv_dma_unmap_alloc` map the memory through `IODMACommand` with that mapper and rewrite RM's
+  page array from physical to device addresses, as `dma_map_*` does on Linux. They accept only memory the driver
   allocated itself (`nv_alloc_pages`) or registered user pages (`nv_register_user_pages`); anything else is refused
   and logged rather than guessed at.
+  - Driver allocations are mapped through their own `IOBufferMemoryDescriptor`.
+  - User pages are mapped through a private physical-range `IOMemoryDescriptor` over the same pages. RM unpins user
+    pages before it unmaps them, so preparing the pin's own descriptor panics the Mac (`complete() while dma active`).
 - Without a mapper (VT-d off, as on most PCs), nothing changes.
 - The installed kext also sets `IOPCIUseDeviceMapper = true` on the NVRM personality, as Apple's GPU and HDA drivers do.
 
@@ -72,13 +74,18 @@ without it. With this patch, an unpatched build matches the shipped 3.1 `NVRM` b
 | GPUs | AMD Radeon Pro Vega II (display) + MSI GeForce RTX 5070 (`10de:2c09`, subsystem `1462:5323`), headless |
 | Boot | rEFInd -> OpenCore 1.0.8 (chainloaded) -> macOS |
 | Driver | NullMoth 3.1 (`install.sh`) + this patch |
-| Result | GSP boots, Metal and Vulkan devices present, card fans idle, no panics |
+| Result | GSP boots, Metal and Vulkan devices present, user pages mapped (0 refusals), card fans idle, no GPU errors (Xid) or panics, LLM inference works (below) |
 
-**User pages, not yet booted:** the first version of the user-pages part (mapping pages that GPU clients pin) **panicked
-at boot** (`complete() while dma active`): it prepared the pin's own memory descriptor, and RM unpins before it unmaps.
-The current patch maps through a private physical descriptor built from the page list instead, for both kinds of
-memory. It has been built and installed but not booted yet. If you tried the earlier commit, update. The allocation-only
-version, which gets GSP running, was booted and tested first. This README will be updated after the next boot test.
+**History, and an update if you tried an earlier commit:**
+
+- The first user-pages version **panicked at boot** (`complete() while dma active`).
+- The next one used a physical-range descriptor for driver allocations too, and the FSP boot failed again (error
+  `0x33`). It is not clear whether that was the descriptor type or a card still stuck after the panic.
+- The current patch is the combination booted and tested above.
+
+**If GSP fails with `unexpected WPR2 already up` after a crash:** a panic while GSP was running leaves the card's
+firmware region set up. Restarts, and even holding the power button, did not clear it here, because the PCIe slots
+keep standby power. Shut down and unplug the Mac for about 30 seconds.
 
 Display paths in NullMoth that still use physical addresses (surface paging, hybrid laptops, framebuffer setup) are
 untouched. They are not used with a headless card, and may need the same treatment for a 5070 that drives a monitor.
@@ -106,9 +113,20 @@ untouched. They are not used with a headless card, and may need the same treatme
 
 ## LLMs on the 5070
 
-llama.cpp built with its Vulkan backend sees the card through NullMoth's NVK
-(`Vulkan0: NVIDIA GeForce RTX 5070 (NVK GB203-A)`). `llm/llama-5070` runs a llama.cpp tool on it. Model runs have not
-been tested yet.
+llama.cpp (tag `v1.1.0`) built with its Vulkan backend (`-DGGML_VULKAN=ON -DGGML_METAL=OFF`, linked to NullMoth's
+loader `/Library/GPUBundles/nvmtl/libvulkan.1.dylib`) runs on the card through NullMoth's NVK. `llm/llama-5070` runs a
+llama.cpp tool on it, with `VK_DRIVER_FILES` pointing at NVK only.
+
+```
+ggml_vulkan: 0 = NVIDIA GeForce RTX 5070 (NVK GB203-A) (NVK) | uma: 0 | fp16: 1 | warp size: 32 | matrix cores: KHR_coopmat
+| model                  |       size | backend | ngl |  test |              t/s |
+| qwen2 1B Q4_K - Medium | 462.96 MiB | Vulkan  |  99 | pp512 | 14180.33 ± 22.82 |
+| qwen2 1B Q4_K - Medium | 462.96 MiB | Vulkan  |  99 |  tg64 |    245.37 ± 0.02 |
+```
+
+The output is correct ("The capital of France is Paris, and the river that runs through it is the Seine."), with no
+GPU errors logged. The card has 12 GB of VRAM. Metal reports a recommended working set of about 8.5 GB, which is
+Metal's usual ~70% guidance, not a limit.
 
 ## Logs
 

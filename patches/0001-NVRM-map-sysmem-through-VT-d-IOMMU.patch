@@ -1,5 +1,5 @@
 diff --git a/kexts/NVRM/os-xnu2.cpp b/kexts/NVRM/os-xnu2.cpp
-index 84711c2..943dca2 100644
+index 84711c2..4982f31 100644
 --- a/kexts/NVRM/os-xnu2.cpp
 +++ b/kexts/NVRM/os-xnu2.cpp
 @@ -6,6 +6,8 @@
@@ -40,13 +40,16 @@ index 84711c2..943dca2 100644
  static NvU32 nv_xnu_dma_bits = 64;
  void   NV_API_CALL nv_set_dma_address_size(nv_state_t *nv, NvU32 bits) { TRC; nv_xnu_dma_bits = bits; kprintf("NVRM-xnu:   dma address size %u bits\n", bits); }
  
-@@ -1196,12 +1218,139 @@ void NV_API_CALL nv_free_kernel_mapping(nv_state_t *nv, void *pAllocPrivate, voi
+@@ -1196,12 +1218,150 @@ void NV_API_CALL nv_free_kernel_mapping(nv_state_t *nv, void *pAllocPrivate, voi
      if (pPrivate) nv_pm_alias_drop(pPrivate);
  }
  
-+// One allocation mapped into the GPU's IOMMU domain; lives in pIovaMapping->pOsData until the unmap. `md` is a physical
-+// descriptor of our own over the same pages: preparing the source's descriptor would tie the mapping to its prepare
-+// state, and RM unpins user pages (complete()) before it unmaps them - "complete() while dma active" panics the Mac.
++// One allocation mapped into the GPU's IOMMU domain; lives in pIovaMapping->pOsData until the unmap.
++// nv_alloc_pages memory is mapped through its own IOBufferMemoryDescriptor (RM unmaps it before nv_free_pages). User
++// pages get a physical descriptor of our own over the same pages instead: RM unpins them (complete()) before it unmaps
++// them, and completing a descriptor with an active DMA command panics the Mac ("complete() while dma active").
++// With a physical descriptor for nv_alloc_pages memory too, the FSP boot failed (0x33); until that is understood,
++// that memory keeps the mapping GSP was seen to boot with.
 +struct nv_xnu_dmamap { IODMACommand *cmd; IOMemoryDescriptor *md; NvU64 bytes; NvU32 nseg; NvU64 seg_off[64], seg_iova[64], seg_len[64]; };
 +
 +// What RM asked to map: memory from nv_alloc_pages, or a client's pinned pages (nv_register_user_pages). `ptes` are the
@@ -116,7 +119,11 @@ index 84711c2..943dca2 100644
 +        kprintf("NVRM-xnu: dma: map of %llu page(s) that is neither an nv_alloc_pages allocation nor registered user pages - refused\n", page_count);
 +        return NV_ERR_INVALID_ARGUMENT;
 +    }
-+    src.md->release();   // only the page list is used from here on; the source's lifetime is RM's business, as on Linux
++    const bool user = kind[0] == 'u';
++    IOMemoryDescriptor *pmd = NULL;
++    if (!user) pmd = src.md;   // keeps the reference the lookup took
++    else {
++    src.md->release();   // only the page list is used from here on; the pin's lifetime is RM's business, as on Linux
 +    const NvU32 nsrc = src.contig ? 1 : src.nptes;
 +    IOAddressRange *rg = (IOAddressRange *)kern_os_malloc((size_t)nsrc * sizeof *rg);
 +    if (!rg) return NV_ERR_NO_MEMORY;
@@ -126,9 +133,10 @@ index 84711c2..943dca2 100644
 +        if (nr && rg[nr - 1].address + rg[nr - 1].length == src.ptes[k]) rg[nr - 1].length += PAGE_SIZE;
 +        else { rg[nr].address = src.ptes[k]; rg[nr].length = PAGE_SIZE; nr++; }
 +    }
-+    IOMemoryDescriptor *pmd = IOMemoryDescriptor::withAddressRanges(rg, nr, kIODirectionInOut | kIOMemoryTypePhysical64, TASK_NULL);
++    pmd = IOMemoryDescriptor::withAddressRanges(rg, nr, kIODirectionInOut | kIOMemoryTypePhysical64, TASK_NULL);
 +    kern_os_free(rg);
 +    if (!pmd) return NV_ERR_NO_MEMORY;
++    }
 +    nv_xnu_dmamap *m = (nv_xnu_dmamap *)kern_os_malloc(sizeof *m);
 +    if (!m) { pmd->release(); return NV_ERR_NO_MEMORY; }
 +    nvx2_memset(m, 0, sizeof *m);
@@ -166,7 +174,10 @@ index 84711c2..943dca2 100644
 +        }
 +        va_array[i] = iova;
 +    }
-+    if (nv_xnu_chat()) kprintf("NVRM-xnu: dma: mapped %llu KB of %s in %u segment(s), first iova 0x%llx\n", m->bytes >> 10, kind, m->nseg, va_array[0]);
++    static volatile SInt32 shown = 0;
++    if (nv_xnu_chat() || OSIncrementAtomic(&shown) < 12)
++        kprintf("NVRM-xnu: dma: mapped %llu KB of %s in %u segment(s): pa 0x%llx -> iova 0x%llx\n", m->bytes >> 10, kind, m->nseg,
++                src.ptes[0], va_array[0]);
 +    *priv = m;
 +    return NV_OK;
 +}
@@ -183,7 +194,7 @@ index 84711c2..943dca2 100644
  
  // What we shipped, by name. The card verifies the signature on a GSP image itself, so this is not an
  // authorisation check; it is how the driver notices that the image on disk is not the one the package
-@@ -1804,11 +1953,41 @@ nv_state_t *NV_API_CALL nv_get_ctl_state(void)
+@@ -1804,11 +1964,41 @@ nv_state_t *NV_API_CALL nv_get_ctl_state(void)
  }
  
  struct nv_xnu_upin { NvU32 magic; IOMemoryDescriptor *md; NvU64 page_count; };
@@ -226,7 +237,7 @@ index 84711c2..943dca2 100644
  NV_STATUS NV_API_CALL os_lock_user_pages(void *address, NvU64 page_count, void **page_array, NvU32 flags)
  {
      if (!address || !page_count || !page_array || ((uintptr_t)address & PAGE_MASK)) return NV_ERR_INVALID_ARGUMENT;
-@@ -1861,6 +2040,12 @@ NV_STATUS NV_API_CALL nv_register_user_pages(nv_state_t *nv, NvU64 page_count, N
+@@ -1861,6 +2051,12 @@ NV_STATUS NV_API_CALL nv_register_user_pages(nv_state_t *nv, NvU64 page_count, N
      nvx2_memset(r, 0, sizeof *r);
      r->a.bytes = page_count * PAGE_SIZE; r->a.page_count = (NvU32)page_count; r->a.page_size = PAGE_SIZE; r->a.cache = NV_MEMORY_CACHED;
      r->pin = p; r->import_priv = import_priv;
@@ -239,7 +250,7 @@ index 84711c2..943dca2 100644
      *priv_data = r;
      return NV_OK;
  }
-@@ -1870,6 +2055,13 @@ void NV_API_CALL nv_unregister_user_pages(nv_state_t *nv, NvU64 page_count, void
+@@ -1870,6 +2066,13 @@ void NV_API_CALL nv_unregister_user_pages(nv_state_t *nv, NvU64 page_count, void
      if (!priv_data || !*priv_data) return;
      nv_xnu_ureg *r = (nv_xnu_ureg *)*priv_data;
      nv_xnu_upin *p = r->pin;
