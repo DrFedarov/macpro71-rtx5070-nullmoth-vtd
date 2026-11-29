@@ -1,0 +1,240 @@
+diff --git a/kexts/NVRM/os-xnu2.cpp b/kexts/NVRM/os-xnu2.cpp
+index 84711c2..335435a 100644
+--- a/kexts/NVRM/os-xnu2.cpp
++++ b/kexts/NVRM/os-xnu2.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include "nv-xnu.h"
+ #include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IODMACommand.h>
++#include <IOKit/IOMapper.h>
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOLocks.h>
+@@ -65,7 +67,27 @@ NvBool NV_API_CALL os_check_access(RsAccessRight accessRight)
+     return (accessRight == RS_ACCESS_PERFMON || accessRight == RS_ACCESS_NICE) ? os_is_administrator() : NV_FALSE;
+ }
+ NvU32  NV_API_CALL os_get_current_process_flags(void) { TRC; return 0; }
+-NvBool NV_API_CALL nv_requires_dma_remap(nv_state_t *nv) { TRC; return NV_FALSE; }
++// A genuine Mac keeps VT-d on (the T2's DMA needs it; OpenCore DisableIoMapper panics a Mac Pro 7,1 at boot), and
++// IOPCIFamily gives each PCI device its own IOMMU domain. There the GPU cannot reach memory by its CPU physical address:
++// RM's FSP boot command (type 0x14) fails with 0x177 and GSP never starts. When the GPU has a mapper, RM is told to
++// remap, and nv_dma_map_alloc below hands it addresses from that mapper. Without one (VT-d off, as on most PCs running
++// macOS), nothing changes: physical addresses, as before.
++// The GPU's own mapper exists when the matching personality sets IOPCIUseDeviceMapper (as Apple's GPU and HDA drivers
++// do; the device then shows iommu-parent). A device without one is translated by the system mapper (Mac Pro 7,1: the
++// 10GbE port and, before IOPCIUseDeviceMapper, this GPU), so that is the fallback.
++static IOMapper *nv_xnu_dma_mapper = NULL;
++NvBool NV_API_CALL nv_requires_dma_remap(nv_state_t *nv)
++{
++    TRC;
++    if (!nv_xnu_dma_mapper && nv && nv->handle) {
++        IOPCIDevice *pci = ((nv_xnu_pci_slot *)nv->handle)->pci;
++        const char *which = "none: physical addresses";
++        if (pci && (nv_xnu_dma_mapper = IOMapper::copyMapperForDevice(pci))) which = "the GPU's own (iommu-parent)";
++        else if (IOMapper::gSystem) { nv_xnu_dma_mapper = IOMapper::gSystem; nv_xnu_dma_mapper->retain(); which = "the system mapper"; }
++        kprintf("NVRM-xnu: dma: IOMMU mapper for the GPU: %s\n", which);
++    }
++    return nv_xnu_dma_mapper ? NV_TRUE : NV_FALSE;
++}
+ static NvU32 nv_xnu_dma_bits = 64;
+ void   NV_API_CALL nv_set_dma_address_size(nv_state_t *nv, NvU32 bits) { TRC; nv_xnu_dma_bits = bits; kprintf("NVRM-xnu:   dma address size %u bits\n", bits); }
+ 
+@@ -1196,12 +1218,124 @@ void NV_API_CALL nv_free_kernel_mapping(nv_state_t *nv, void *pAllocPrivate, voi
+     if (pPrivate) nv_pm_alias_drop(pPrivate);
+ }
+ 
++// One allocation mapped into the GPU's IOMMU domain; lives in pIovaMapping->pOsData until the unmap.
++struct nv_xnu_dmamap { IODMACommand *cmd; IOMemoryDescriptor *md; NvU64 bytes; NvU32 nseg; NvU64 seg_off[64], seg_iova[64], seg_len[64]; };
++
++// What RM asked to map: memory from nv_alloc_pages, or a client's pinned pages (nv_register_user_pages). `ptes` are the
++// CPU physical addresses RM was given for it, one per page (or one for contiguous memory); `md` is retained.
++struct nv_dmasrc { IOMemoryDescriptor *md; const NvU64 *ptes; NvU32 nptes; NvU64 bytes; bool contig; };
++static bool nv_dmamap_user_source(const void *p, nv_dmasrc *src);   // after nv_xnu_ureg, below
++
++// Device address of byte `off` of the mapped allocation, or 0 when it falls outside every segment.
++static NvU64 nv_dmamap_iova(const nv_xnu_dmamap *m, NvU64 off)
++{
++    for (NvU32 s = 0; s < m->nseg; s++)
++        if (off >= m->seg_off[s] && off < m->seg_off[s] + m->seg_len[s]) return m->seg_iova[s] + (off - m->seg_off[s]);
++    return 0;
++}
++
++// RM's private data is read as a record only when it is on one of our live lists: an nv_alloc_pages allocation here,
++// or a registered user-page range (nv_dmamap_user_source). Anything else is refused.
++static bool nv_dmamap_alloc_source(const void *p, nv_dmasrc *src)
++{
++    if (!p || !nv_pm_lock) return false;
++    bool found = false;
++    IOSimpleLockLock(nv_pm_lock);
++    for (const nv_xnu_alloc *x = nv_pm_head; x; x = x->next)
++        if (x == p) {
++            if (x->md && x->ptes) {
++                x->md->retain();
++                *src = { x->md, x->ptes, x->nptes, x->bytes, (bool)(x->contig || x->nptes == 1) };
++                found = true;
++            }
++            break;
++        }
++    IOSimpleLockUnlock(nv_pm_lock);
++    return found;
++}
++
++// Offset in the source of CPU physical address `pa`; `hint` is the page RM most likely means (its arrays follow ours).
++static bool nv_dmamap_offset(const nv_dmasrc *a, NvU64 pa, NvU64 hint, NvU64 *off)
++{
++    if (a->contig) {
++        if (pa < a->ptes[0] || pa >= a->ptes[0] + a->bytes) return false;
++        *off = pa - a->ptes[0]; return true;
++    }
++    const NvU64 page = pa & ~(NvU64)(PAGE_SIZE - 1);
++    if (hint < a->nptes && a->ptes[hint] == page) { *off = hint * PAGE_SIZE + (pa - page); return true; }
++    for (NvU32 k = 0; k < a->nptes; k++)
++        if (a->ptes[k] == page) { *off = (NvU64)k * PAGE_SIZE + (pa - page); return true; }
++    return false;
++}
++
++static void nv_dmamap_free(nv_xnu_dmamap *m, bool prepared)
++{
++    if (prepared) m->cmd->complete();
++    m->cmd->clearMemoryDescriptor(); m->cmd->release(); m->md->release(); kern_os_free(m);
++}
++
+ NV_STATUS NV_API_CALL nv_dma_map_alloc(nv_dma_device_t *dev, NvU64 page_count, NvU64 *va_array, NvBool contig, NvBool cache_type, void **priv)
+ {
+-    kprintf("NVRM-xnu: >nv_dma_map_alloc pages=%llu contig=%u first=0x%llx (identity)\n", page_count, contig, va_array ? va_array[0] : 0);
+-    *priv = NULL; return NV_OK;
++    if (!nv_xnu_dma_mapper) {
++        kprintf("NVRM-xnu: >nv_dma_map_alloc pages=%llu contig=%u first=0x%llx (identity)\n", page_count, contig, va_array ? va_array[0] : 0);
++        *priv = NULL; return NV_OK;
++    }
++    nv_dmasrc src = {};
++    const char *kind = "allocation";
++    if (!priv || !va_array || !(nv_dmamap_alloc_source(*priv, &src) || (kind = "user pages", nv_dmamap_user_source(*priv, &src)))) {
++        kprintf("NVRM-xnu: dma: map of %llu page(s) that is neither an nv_alloc_pages allocation nor registered user pages - refused\n", page_count);
++        return NV_ERR_INVALID_ARGUMENT;
++    }
++    nv_xnu_dmamap *m = (nv_xnu_dmamap *)kern_os_malloc(sizeof *m);
++    if (!m) { src.md->release(); return NV_ERR_NO_MEMORY; }
++    nvx2_memset(m, 0, sizeof *m);
++    m->md = src.md; m->bytes = src.bytes;   // the source's reference now belongs to the mapping
++    m->cmd = IODMACommand::withSpecification(kIODMACommandOutputHost64, nv_xnu_dma_bits >= 64 ? 64 : (UInt8)nv_xnu_dma_bits, 0,
++                                             IODMACommand::kMapped, 0, 1, nv_xnu_dma_mapper, NULL);
++    if (!m->cmd) { m->md->release(); kern_os_free(m); return NV_ERR_NO_MEMORY; }
++    IOReturn r = m->cmd->setMemoryDescriptor(m->md, false);
++    if (r == kIOReturnSuccess) r = m->cmd->prepare(0, m->bytes);
++    if (r != kIOReturnSuccess) {
++        kprintf("NVRM-xnu: dma: mapping %llu KB of %s failed (0x%x)\n", m->bytes >> 10, kind, r);
++        nv_dmamap_free(m, false);
++        return NV_ERR_OPERATING_SYSTEM;
++    }
++    UInt64 pos = 0;
++    while (pos < m->bytes && m->nseg < 64) {
++        IODMACommand::Segment64 seg[8]; UInt32 ns = 8; const UInt64 at = pos;
++        if (m->cmd->gen64IOVMSegments(&pos, seg, &ns) != kIOReturnSuccess || ns == 0) break;
++        UInt64 o = at;
++        for (UInt32 s = 0; s < ns && m->nseg < 64; s++) {
++            m->seg_off[m->nseg] = o; m->seg_iova[m->nseg] = seg[s].fIOVMAddr; m->seg_len[m->nseg] = seg[s].fLength;
++            o += seg[s].fLength; m->nseg++;
++        }
++    }
++    // Translate in place: RM passed CPU physical addresses and reads back device addresses (as dma_map_* does on Linux).
++    const NvU64 n = contig ? 1 : page_count;
++    for (NvU64 i = 0; i < n; i++) {
++        NvU64 off = 0, iova = 0;
++        if (!nv_dmamap_offset(&src, va_array[i], i, &off) || !(iova = nv_dmamap_iova(m, off)) ||
++            (contig && nv_dmamap_iova(m, off + (page_count * PAGE_SIZE) - 1) != iova + (page_count * PAGE_SIZE) - 1)) {
++            kprintf("NVRM-xnu: dma: %s page %llu (pa 0x%llx) of %llu has no device address (%u segment(s)) - refused\n",
++                    kind, i, va_array[i], page_count, m->nseg);
++            nv_dmamap_free(m, true);
++            return NV_ERR_INVALID_ADDRESS;
++        }
++        va_array[i] = iova;
++    }
++    if (nv_xnu_chat()) kprintf("NVRM-xnu: dma: mapped %llu KB of %s in %u segment(s), first iova 0x%llx\n", m->bytes >> 10, kind, m->nseg, va_array[0]);
++    *priv = m;
++    return NV_OK;
++}
++NV_STATUS NV_API_CALL nv_dma_unmap_alloc(nv_dma_device_t *dev, NvU64 page_count, NvU64 *va_array, void **priv)
++{
++    TRC;
++    nv_xnu_dmamap *m = (priv && nv_xnu_dma_mapper) ? (nv_xnu_dmamap *)*priv : NULL;
++    if (!m) return NV_OK;
++    nv_dmamap_free(m, true);
++    *priv = NULL;
++    return NV_OK;
+ }
+-NV_STATUS NV_API_CALL nv_dma_unmap_alloc(nv_dma_device_t *dev, NvU64 page_count, NvU64 *va_array, void **priv) { TRC; return NV_OK; }
+ 
+ // What we shipped, by name. The card verifies the signature on a GSP image itself, so this is not an
+ // authorisation check; it is how the driver notices that the image on disk is not the one the package
+@@ -1804,11 +1938,41 @@ nv_state_t *NV_API_CALL nv_get_ctl_state(void)
+ }
+ 
+ struct nv_xnu_upin { NvU32 magic; IOMemoryDescriptor *md; NvU64 page_count; };
+-struct nv_xnu_ureg { nv_xnu_alloc a; nv_xnu_upin *pin; void *import_priv; };
++struct nv_xnu_ureg { nv_xnu_alloc a; nv_xnu_upin *pin; void *import_priv;
++                     NvU64 *ptes; struct nv_xnu_ureg *uprev, *unext; };   // ptes/links: for nv_dma_map_alloc under VT-d
+ static const NvU32 kNvUpinMagic = 0x55504e31u;
+ static volatile SInt64 nv_upin_live = 0, nv_upin_pages = 0, nv_upin_total = 0;
+ static const NvU64 kNvUpinMaxPages = 1ULL << 20;
+ 
++// Registered user-page ranges, so nv_dma_map_alloc can tell one from any other private data RM hands it.
++static IOSimpleLock *nv_ureg_lock = NULL;
++static nv_xnu_ureg *nv_ureg_head = NULL;
++static bool nv_ureg_init(void)
++{
++    if (nv_ureg_lock) return true;
++    IOSimpleLock *l = IOSimpleLockAlloc();
++    if (!l) return false;
++    if (!OSCompareAndSwapPtr(NULL, l, (void * volatile *)&nv_ureg_lock)) IOSimpleLockFree(l);
++    return true;
++}
++static bool nv_dmamap_user_source(const void *p, nv_dmasrc *src)
++{
++    if (!p || !nv_ureg_lock) return false;
++    bool found = false;
++    IOSimpleLockLock(nv_ureg_lock);
++    for (const nv_xnu_ureg *r = nv_ureg_head; r; r = r->unext)
++        if (r == p) {
++            if (r->pin && r->pin->magic == kNvUpinMagic && r->pin->md && r->ptes) {
++                r->pin->md->retain();
++                *src = { r->pin->md, r->ptes, r->a.page_count, r->a.bytes, r->a.page_count == 1 };
++                found = true;
++            }
++            break;
++        }
++    IOSimpleLockUnlock(nv_ureg_lock);
++    return found;
++}
++
+ NV_STATUS NV_API_CALL os_lock_user_pages(void *address, NvU64 page_count, void **page_array, NvU32 flags)
+ {
+     if (!address || !page_count || !page_array || ((uintptr_t)address & PAGE_MASK)) return NV_ERR_INVALID_ARGUMENT;
+@@ -1861,6 +2025,12 @@ NV_STATUS NV_API_CALL nv_register_user_pages(nv_state_t *nv, NvU64 page_count, N
+     nvx2_memset(r, 0, sizeof *r);
+     r->a.bytes = page_count * PAGE_SIZE; r->a.page_count = (NvU32)page_count; r->a.page_size = PAGE_SIZE; r->a.cache = NV_MEMORY_CACHED;
+     r->pin = p; r->import_priv = import_priv;
++    if (nv_xnu_dma_mapper && nv_ureg_init() && (r->ptes = (NvU64 *)kern_os_malloc((size_t)page_count * sizeof(NvU64)))) {
++        for (NvU64 i = 0; i < page_count; i++) r->ptes[i] = phys_addr[i];
++        IOSimpleLockLock(nv_ureg_lock);
++        r->uprev = NULL; r->unext = nv_ureg_head; if (nv_ureg_head) nv_ureg_head->uprev = r; nv_ureg_head = r;
++        IOSimpleLockUnlock(nv_ureg_lock);
++    }
+     *priv_data = r;
+     return NV_OK;
+ }
+@@ -1870,6 +2040,13 @@ void NV_API_CALL nv_unregister_user_pages(nv_state_t *nv, NvU64 page_count, void
+     if (!priv_data || !*priv_data) return;
+     nv_xnu_ureg *r = (nv_xnu_ureg *)*priv_data;
+     nv_xnu_upin *p = r->pin;
++    if (r->ptes) {
++        IOSimpleLockLock(nv_ureg_lock);
++        if (r->uprev) r->uprev->unext = r->unext; else if (nv_ureg_head == r) nv_ureg_head = r->unext;
++        if (r->unext) r->unext->uprev = r->uprev;
++        IOSimpleLockUnlock(nv_ureg_lock);
++        kern_os_free(r->ptes);
++    }
+     if (import_priv) *import_priv = r->import_priv;
+     *priv_data = p;
+     kern_os_free(r);

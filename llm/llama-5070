@@ -1,0 +1,9 @@
+#!/bin/bash
+# Runs a llama.cpp tool on the RTX 5070 through NullMoth's Vulkan driver (NVK). Only works on an OpenCore boot.
+# usage: llama-5070 <cli|bench|server> [llama.cpp args...]   e.g. llama-5070 cli -m model.gguf -ngl 99 -p "Hello"
+set -euo pipefail
+BIN="$(cd "$(dirname "$0")" && pwd)/llama.cpp/build/bin"
+tool=${1:?usage: llama-5070 <cli|bench|server> [args...]}; shift
+nvram 4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:opencore-version >/dev/null 2>&1 || { echo "not an OpenCore boot: the NVIDIA driver is off" >&2; exit 1; }
+export VK_DRIVER_FILES=/Library/GPUBundles/nvmtl/nvk_icd.json DYLD_LIBRARY_PATH=/Library/GPUBundles/nvmtl
+exec "$BIN/llama-$tool" "$@"

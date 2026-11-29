@@ -1,0 +1,26 @@
+Licensing of this repository
+
+- patches/0001-NVRM-map-sysmem-through-VT-d-IOMMU.patch and patches/0002-build-kms620-strip-return-thunk.patch modify
+  NullMoth's NVIDIA macOS driver and are covered by its licence, the PolyForm Noncommercial License 1.0.0
+  (LICENSE-NullMoth-PolyForm-Noncommercial-1.0.0.txt, https://polyformproject.org/licenses/noncommercial/1.0.0).
+  Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+  Use is limited to noncommercial purposes.
+
+- Everything else in this repository (scripts/, opencore/, llm/, README.md) is released under the MIT License:
+
+MIT License
+
+Copyright (c) 2026 DrFedarov
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
